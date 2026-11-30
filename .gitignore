@@ -22,3 +22,7 @@ packages/
 # Windows
 Thumbs.db
 Desktop.ini
+
+# Publish artifacts
+publish/
+*.zip
