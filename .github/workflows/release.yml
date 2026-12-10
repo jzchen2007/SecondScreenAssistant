@@ -26,13 +26,18 @@ jobs:
         run: dotnet restore SecondScreenAssistant.csproj
 
       - name: Publish win-x64 portable package
+        shell: pwsh
         run: |
+          $tag = "${{ github.ref_name }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "dev" }
+          $zipName = "SecondScreenAssistant-$tag-win-x64.zip"
           dotnet publish SecondScreenAssistant.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish/win-x64
-          Compress-Archive -Path publish/win-x64/* -DestinationPath SecondScreenAssistant-win-x64.zip -Force
+          Compress-Archive -Path publish/win-x64/* -DestinationPath $zipName -Force
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Upload Release Asset
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: SecondScreenAssistant-win-x64.zip
+          files: ${{ env.ZIP_NAME }}
           generate_release_notes: true

@@ -59,6 +59,7 @@ public partial class MainWindow : Window
     private readonly AudioService _audioService = new();
     private readonly SystemMonitorService _monitorService = new();
     private readonly WindowDockService _dockService = new();
+    private readonly AtkMouseService _atkMouseService = new();
 
     private readonly ObservableCollection<AppSessionViewModel> _appSessions = new();
     private readonly DispatcherTimer _statusTimer = new() { Interval = TimeSpan.FromSeconds(1.5) };
@@ -66,12 +67,17 @@ public partial class MainWindow : Window
 
     private List<DisplayMonitorInfo> _monitors = new();
     private int _currentMonitorIndex;
+    private DisplayMonitorInfo? _targetMonitor;
+    private bool _isApplyingMonitorRect;
+
     private bool _noActivateEnabled = true;
     private bool _isFullscreen;
     private bool _isMediaExpanded;
     private bool _isFocusMode;
     private bool _preventSleep;
     private bool _suppressSliderEvents;
+    private bool _isSwitchingAtkProfile;
+    private int _currentAtkProfile = -1;
     private int _statusTickCount;
 
     private int _pomodoroTotalSeconds = 25 * 60;
@@ -91,10 +97,11 @@ public partial class MainWindow : Window
         _pomodoroTimer.Tick += PomodoroTimer_Tick;
     }
 
-    private void Window_Loaded(object sender, RoutedEventArgs e)
+    protected override void OnSourceInitialized(EventArgs e)
     {
-        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        base.OnSourceInitialized(e);
 
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
         int dark = 1;
         int corner = NativeMethods.DWMWCP_ROUND;
         NativeMethods.DwmSetWindowAttribute(hwnd, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
@@ -102,12 +109,41 @@ public partial class MainWindow : Window
 
         ApplyNoActivateStyle(hwnd, _noActivateEnabled);
         PositionOnPreferredMonitor();
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+
+        if (_targetMonitor != null && _isApplyingMonitorRect)
+        {
+            var monitor = _targetMonitor;
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+            {
+                if (_targetMonitor != null)
+                {
+                    ApplyTargetMonitorRect(monitor);
+                }
+            });
+        }
+    }
+
+    private void Window_Loaded(object sender, RoutedEventArgs e)
+    {
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+
+        if (_targetMonitor != null)
+        {
+            ApplyTargetMonitorRect(_targetMonitor);
+        }
 
         _dockService.Initialize(hwnd);
         RefreshAudioUI();
         RefreshBrightnessUI();
         UpdateSystemStatus();
+        UpdateToggleButtonStyles();
         _statusTimer.Start();
+        _ = RefreshAtkMouseAsync();
     }
 
     private void Window_Closing(object? sender, CancelEventArgs e)
@@ -117,6 +153,7 @@ public partial class MainWindow : Window
         if (_preventSleep) SystemMonitorService.SetPreventSleep(false);
         _dockService.Dispose();
         _audioService.Dispose();
+        _atkMouseService.Dispose();
     }
 
     private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -151,35 +188,94 @@ public partial class MainWindow : Window
         _monitors = MonitorService.GetMonitors();
         if (_monitors.Count == 0) return;
 
-        var preferred = MonitorService.GetPreferredSecondaryMonitor();
-        _currentMonitorIndex = preferred != null ? _monitors.IndexOf(preferred) : 0;
+        var preferred = _monitors.FirstOrDefault(m => !m.IsPrimary && m.IsPortrait)
+            ?? _monitors.FirstOrDefault(m => !m.IsPrimary)
+            ?? _monitors[0];
+        _currentMonitorIndex = _monitors.IndexOf(preferred);
         if (_currentMonitorIndex < 0) _currentMonitorIndex = 0;
 
         MoveToMonitor(_monitors[_currentMonitorIndex]);
     }
 
-    private void MoveToMonitor(DisplayMonitorInfo monitor)
+    private (int x, int y, int w, int h) ComputeTargetMonitorRect(DisplayMonitorInfo monitor)
     {
-        IntPtr hwnd = new WindowInteropHelper(this).Handle;
         var rect = _isFullscreen ? monitor.Bounds : monitor.WorkArea;
         int pad = _isFullscreen ? 0 : 16;
 
+        int x = rect.Left + pad;
+        int y = rect.Top + pad;
+        int w = Math.Min(rect.Width, Math.Max(420, rect.Width - pad * 2));
+        int h = Math.Min(rect.Height, Math.Max(540, rect.Height - pad * 2));
+        return (x, y, w, h);
+    }
+
+    private void ApplyTargetMonitorRect(DisplayMonitorInfo monitor)
+    {
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+
+        if (WindowState != WindowState.Normal)
+        {
+            WindowState = WindowState.Normal;
+        }
+
+        var (x, y, w, h) = ComputeTargetMonitorRect(monitor);
         NativeMethods.SetWindowPos(
             hwnd,
             IntPtr.Zero,
-            rect.Left + pad,
-            rect.Top + pad,
-            Math.Max(480, rect.Width - pad * 2),
-            Math.Max(600, rect.Height - pad * 2),
-            NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
+            x,
+            y,
+            w,
+            h,
+            NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_FRAMECHANGED);
+    }
 
+    private void MoveToMonitor(DisplayMonitorInfo monitor)
+    {
+        _targetMonitor = monitor;
+        _isApplyingMonitorRect = true;
+
+        ApplyTargetMonitorRect(monitor);
         SwitchMonitorBtn.Content = monitor.IsPrimary ? "当前: 主屏" : "当前: 副屏";
+
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero && _targetMonitor == monitor)
+            {
+                var (x, y, w, h) = ComputeTargetMonitorRect(monitor);
+                if (NativeMethods.GetWindowRect(hwnd, out var cur))
+                {
+                    if (Math.Abs(cur.Left - x) > 2 ||
+                        Math.Abs(cur.Top - y) > 2 ||
+                        Math.Abs(cur.Width - w) > 2 ||
+                        Math.Abs(cur.Height - h) > 2)
+                    {
+                        ApplyTargetMonitorRect(monitor);
+                    }
+                }
+            }
+
+            _isApplyingMonitorRect = false;
+            UpdateMediaSlotScreenRect();
+        });
+    }
+
+    private void UpdateToggleButtonStyles()
+    {
+        var normalStyle = (Style)FindResource("PillButtonStyle");
+        var activeStyle = (Style)FindResource("GlassActivePillStyle");
+
+        FullscreenBtn.Style = _isFullscreen ? activeStyle : normalStyle;
+        FocusModeBtn.Style = _noActivateEnabled ? activeStyle : normalStyle;
+        PreventSleepBtn.Style = _preventSleep ? activeStyle : normalStyle;
     }
 
     private void FullscreenBtn_Click(object sender, RoutedEventArgs e)
     {
         _isFullscreen = !_isFullscreen;
         FullscreenBtn.Content = _isFullscreen ? "全屏: 开" : "全屏: 关";
+        UpdateToggleButtonStyles();
         if (_monitors.Count > 0 && _currentMonitorIndex < _monitors.Count)
         {
             MoveToMonitor(_monitors[_currentMonitorIndex]);
@@ -202,6 +298,7 @@ public partial class MainWindow : Window
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
         ApplyNoActivateStyle(hwnd, _noActivateEnabled);
         FocusModeBtn.Content = _noActivateEnabled ? "不抢焦点: 开" : "不抢焦点: 关";
+        UpdateToggleButtonStyles();
     }
 
     private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -300,11 +397,24 @@ public partial class MainWindow : Window
         if (source?.CompositionTarget == null) return;
 
         var dpiMatrix = source.CompositionTarget.TransformToDevice;
-        Point topLeftDip = MediaCardBorder.TranslatePoint(new Point(14, 54), this);
         Point screenOrigin = PointToScreen(new Point(0, 0));
 
-        double widthDip = Math.Max(320, MediaCardBorder.ActualWidth - 28);
-        double heightDip = Math.Round(widthDip * 9.0 / 16.0);
+        Point topLeftDip;
+        double widthDip;
+        double heightDip;
+
+        if (_isMediaExpanded && MediaSlotContainer.IsVisible && MediaSlotContainer.ActualWidth > 0)
+        {
+            topLeftDip = MediaSlotContainer.TranslatePoint(new Point(0, 0), this);
+            widthDip = MediaSlotContainer.ActualWidth;
+            heightDip = Math.Max(MediaSlotContainer.ActualHeight, Math.Round(widthDip * 9.0 / 16.0));
+        }
+        else
+        {
+            topLeftDip = MediaCardBorder.TranslatePoint(new Point(14, 54), this);
+            widthDip = Math.Max(320, MediaCardBorder.ActualWidth - 28);
+            heightDip = Math.Round(widthDip * 9.0 / 16.0);
+        }
 
         int left = (int)Math.Round(screenOrigin.X + topLeftDip.X * dpiMatrix.M11);
         int top = (int)Math.Round(screenOrigin.Y + topLeftDip.Y * dpiMatrix.M22);
@@ -335,10 +445,10 @@ public partial class MainWindow : Window
             }
             else
             {
-                MediaSlotContainer.BorderBrush = new SolidColorBrush(Color.FromRgb(0x28, 0x31, 0x42));
-                MediaSlotContainer.BorderThickness = new Thickness(1.5);
+                MediaSlotContainer.BorderBrush = new SolidColorBrush(Color.FromArgb(0x2C, 0xFF, 0xFF, 0xFF));
+                MediaSlotContainer.BorderThickness = new Thickness(1.2);
                 DropHintTitle.Text = "拖入任意视频 / 浏览器窗口到此区域";
-                DropHintTitle.Foreground = (Brush)FindResource("TextSecondaryBrush");
+                DropHintTitle.Foreground = new SolidColorBrush(Color.FromRgb(0xCB, 0xD5, 0xE1));
             }
         });
     }
@@ -576,6 +686,7 @@ public partial class MainWindow : Window
         _preventSleep = !_preventSleep;
         SystemMonitorService.SetPreventSleep(_preventSleep);
         PreventSleepBtn.Content = _preventSleep ? "防休眠: 开" : "防休眠: 关";
+        UpdateToggleButtonStyles();
     }
 
     private void UpdateSystemStatus()
@@ -608,6 +719,101 @@ public partial class MainWindow : Window
         if (_statusTickCount % 4 == 0 && !_isFocusMode)
         {
             SyncAppSessionsIfChanged();
+        }
+        if (_statusTickCount % 10 == 0 && !_isFocusMode && !_isSwitchingAtkProfile)
+        {
+            _ = RefreshAtkMouseAsync();
+        }
+    }
+
+    #endregion
+
+    #region 键鼠配置 (ATK HUB 板载配置切换)
+
+    private Button[] GetAtkProfileButtons() =>
+        new[] { AtkProfileBtn0, AtkProfileBtn1, AtkProfileBtn2, AtkProfileBtn3 };
+
+    private async Task RefreshAtkMouseAsync()
+    {
+        if (_isSwitchingAtkProfile) return;
+        var status = await _atkMouseService.QueryStatusAsync();
+        ApplyAtkStatusToUI(status);
+    }
+
+    private void ApplyAtkStatusToUI(AtkMouseStatus status)
+    {
+        AtkStatusText.Text = status.StatusText;
+        _currentAtkProfile = status.CurrentProfileIndex;
+
+        var normalStyle = (Style)FindResource("PillButtonStyle");
+        var activeStyle = (Style)FindResource("GlassActivePillStyle");
+        var buttons = GetAtkProfileButtons();
+
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            buttons[i].IsEnabled = status.IsConnected && !_isSwitchingAtkProfile;
+            buttons[i].Style = (status.IsConnected && i == _currentAtkProfile) ? activeStyle : normalStyle;
+        }
+
+        if (!status.IsConnected)
+        {
+            AtkFeedbackText.Text = "当前: 未连接";
+        }
+        else if (_currentAtkProfile >= 0 && _currentAtkProfile < 4)
+        {
+            AtkFeedbackText.Text = $"当前: 板载 {_currentAtkProfile + 1}";
+        }
+        else
+        {
+            AtkFeedbackText.Text = "当前: 未知档位";
+        }
+    }
+
+    private async void RefreshAtkBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isSwitchingAtkProfile) return;
+        RefreshAtkBtn.IsEnabled = false;
+        AtkFeedbackText.Text = "检测中...";
+        try
+        {
+            await RefreshAtkMouseAsync();
+        }
+        finally
+        {
+            RefreshAtkBtn.IsEnabled = true;
+        }
+    }
+
+    private async void AtkProfileBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isSwitchingAtkProfile) return;
+        if (sender is not Button btn || btn.Tag is not string tagStr || !int.TryParse(tagStr, out int index))
+            return;
+
+        if (index == _currentAtkProfile)
+            return;
+
+        _isSwitchingAtkProfile = true;
+        RefreshAtkBtn.IsEnabled = false;
+        foreach (var b in GetAtkProfileButtons()) b.IsEnabled = false;
+        AtkFeedbackText.Text = $"正在切换至板载 {index + 1}...";
+
+        try
+        {
+            var result = await _atkMouseService.SwitchProfileAsync(index);
+            _isSwitchingAtkProfile = false;
+            ApplyAtkStatusToUI(result);
+        }
+        catch (Exception ex)
+        {
+            _isSwitchingAtkProfile = false;
+            AtkFeedbackText.Text = $"切换失败: {ex.Message}";
+            foreach (var b in GetAtkProfileButtons()) b.IsEnabled = true;
+        }
+        finally
+        {
+            _isSwitchingAtkProfile = false;
+            RefreshAtkBtn.IsEnabled = true;
         }
     }
 
